@@ -1,0 +1,262 @@
+name: image
+
+on:
+  schedule:
+    - cron: '41 * * * *'
+  push:
+    branches:
+      - patched
+  workflow_dispatch:
+
+# Serialize updates to the shared image tags.
+concurrency:
+  group: image
+
+permissions:
+  contents: read
+  packages: write
+  statuses: write
+
+env:
+  IMAGE: ghcr.io/pixelhabits/storyteller
+  UPSTREAM: https://gitlab.com/storyteller-platform/storyteller
+  # The images upstream's .gitlab/ci/publish-web.yml builds: the two CPU builds form one multi-architecture image,
+  # and each GPU build gets the variant as a suffix.
+  VARIANTS: >-
+    [
+      {"name": "amd64", "runner": "ubuntu-24.04", "base": "main", "whisper": ""},
+      {"name": "arm64", "runner": "ubuntu-24.04-arm", "base": "main", "whisper": ""},
+      {"name": "cuda-13.1.0", "major": "cuda-13", "runner": "ubuntu-24.04", "base": "cuda-13.1", "whisper": "linux-x64-cuda-13.1.0"},
+      {"name": "cuda-12.9.0", "major": "cuda-12", "runner": "ubuntu-24.04", "base": "cuda-12.9", "whisper": "linux-x64-cuda-12.9.0"},
+      {"name": "cuda-11.8.0", "major": "cuda-11", "runner": "ubuntu-24.04", "base": "cuda-11.8", "whisper": "linux-x64-cuda-11.8.0"},
+      {"name": "vulkan", "runner": "ubuntu-24.04", "base": "vulkan", "whisper": "linux-x64-vulkan"}
+    ]
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      head: ${{ steps.release.outputs.head }}
+      build: ${{ steps.release.outputs.build }}
+      failure: ${{ steps.release.outputs.failure }}
+      variants: ${{ steps.release.outputs.variants }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: patched
+          fetch-depth: 0
+          sparse-checkout: .github/workflows
+      - name: Log in to GHCR
+        env:
+          TOKEN: ${{ github.token }}
+        run: echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Find upstream release and the images to build
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The newest server release on the v3 line: a beta, a release candidate or a final release.
+          tag=$(curl -fsS "https://gitlab.com/api/v4/projects/storyteller-platform%2Fstoryteller/releases?per_page=100" \
+            | jq -er 'first(.[].tag_name | select(test("^web-v3\\.[0-9]+\\.[0-9]+(-(beta|rc)\\.[0-9]+)?$")))')
+          # Client and documentation changes do not affect the server image.
+          head=$(git log -1 --format=%H -- . \
+            ':(exclude)applications/clients' ':(exclude)applications/mobile' \
+            ':(exclude)libraries/StorytellerKit' ':(exclude)Package.swift' \
+            ':(exclude)Package.resolved' ':(exclude)FORK.md')
+          build="${tag#web-v}-${head::9}"
+          failure="Cannot build on $tag"
+          {
+            echo "tag=$tag"
+            echo "head=$head"
+            echo "build=$build"
+            echo "failure=$failure"
+          } >> "$GITHUB_OUTPUT"
+          # A conflict or a failing test stays reported on the server commit until it or the release changes.
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            reported=$(gh api "repos/$GITHUB_REPOSITORY/commits/$head/status" \
+              --jq '.statuses[] | select(.context == "image") | .description')
+            if [ "$reported" = "$failure" ]; then
+              echo "Already reported: $failure"
+              echo "variants=[]" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          missing=()
+          for name in $(jq -r '.[].name' <<< "$VARIANTS"); do
+            if docker manifest inspect "$IMAGE:$build-$name" > /dev/null 2>&1; then
+              echo "$IMAGE:$build-$name is already published"
+            else
+              missing+=("$name")
+            fi
+          done
+          echo "variants=$(jq -c --args '[.[] | select(.name | IN($ARGS.positional[]))]' "${missing[@]}" <<< "$VARIANTS")" >> "$GITHUB_OUTPUT"
+
+  # Upstream's CI names its test suites and what they need, so this runs a suite it adds, renames or moves too.
+  test:
+    needs: release
+    if: needs.release.outputs.variants != '[]'
+    runs-on: ubuntu-24.04
+    steps:
+      - &checkout
+        name: Checkout patched
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.head }}
+          fetch-depth: 0
+      - &rebase
+        name: Rebase onto the release
+        id: rebase
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+          # The runner installs Git LFS for every repository, and upstream's large files are not on GitHub.
+          GIT_LFS_SKIP_SMUDGE: '1'
+        run: |
+          git fetch --quiet --no-tags "$UPSTREAM.git" "+refs/tags/$TAG:refs/tags/$TAG"
+          if git merge-base --is-ancestor "$TAG" HEAD; then
+            echo "patched already contains $TAG"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ! git rebase "$TAG"; then
+            {
+              echo "### Rebase of patched onto $TAG conflicts"
+              echo
+              echo "Stopped at $(git log -1 --format='%h %s' REBASE_HEAD) on:"
+              git diff --name-only --diff-filter=U | sed 's/^/- /'
+            } >> "$GITHUB_STEP_SUMMARY"
+            git rebase --abort
+            exit 1
+          fi
+      # Upstream keeps these in its large-file storage, which GitHub does not have.
+      - name: Fetch test fixtures
+        run: |
+          git config lfs.url "$UPSTREAM.git/info/lfs"
+          git lfs pull
+      - name: Set up the tests
+        # The mobile app is not in the image.
+        run: |
+          yq 'del(.["test-mobile"]) | with_entries(select(.key == "test-*")) | .[].script[]' .gitlab/ci/check.yml \
+            | awk '!seen[$0]++' > "$RUNNER_TEMP/commands"
+          docker run --detach --name tests --env CI --env NO_COLOR=1 --volume "$PWD:$PWD" --workdir "$PWD" \
+            registry.gitlab.com/storyteller-platform/storyteller/storyteller-base:main sleep infinity
+          docker exec tests sh -exc "$(grep -v '^yarn test:' "$RUNNER_TEMP/commands")"
+      - name: Test
+        id: test
+        shell: bash
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          run() {
+            echo "::group::$2"
+            if ! docker exec --workdir "$PWD/$1" tests sh -c "$2" 2>&1 | tee "$RUNNER_TEMP/output"; then
+              {
+                echo "### \`$2\` fails on $TAG"
+                echo '```'
+                tail -n 40 "$RUNNER_TEMP/output"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            echo '::endgroup::'
+          }
+
+          mapfile -t suites < <(grep '^yarn test:' "$RUNNER_TEMP/commands")
+          if [ ${#suites[@]} -eq 0 ]; then
+            echo "### No test suites in .gitlab/ci/check.yml of $TAG" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          for suite in "${suites[@]}"; do run . "$suite"; done
+
+          # The tests patched adds or changes, in case upstream's suites leave them out.
+          for file in $(git diff --name-only "$TAG" HEAD -- '*.test.ts'); do
+            package=$(cut -d/ -f1,2 <<< "$file")
+            run "$package" "yarn vitest run ${file#"$package/"}"
+          done
+      - name: Report a failure a retry cannot fix
+        if: failure() && (steps.rebase.outcome == 'failure' || steps.test.outcome == 'failure')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD: ${{ needs.release.outputs.head }}
+          FAILURE: ${{ needs.release.outputs.failure }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" \
+            -f state=failure -f context=image -f description="$FAILURE" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+  image:
+    needs: [release, test]
+    if: needs.release.outputs.variants != '[]'
+    name: image (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.release.outputs.variants) }}
+    steps:
+      - *checkout
+      - *rebase
+      - name: Log in to GHCR
+        env:
+          TOKEN: ${{ github.token }}
+        run: echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Build and push
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+          HEAD: ${{ needs.release.outputs.head }}
+          NAME: ${{ needs.release.outputs.build }}-${{ matrix.name }}
+          BASE: ${{ matrix.base }}
+          WHISPER: ${{ matrix.whisper }}
+        run: |
+          docker build --tag "$IMAGE:$NAME" \
+            --build-arg BASE_TAG="$BASE" --build-arg WHISPER_VARIANT="$WHISPER" --build-arg CI_COMMIT_TAG="$TAG" \
+            --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label org.opencontainers.image.revision="$HEAD" \
+            --label org.opencontainers.image.version="${TAG#web-v}" .
+          docker push "$IMAGE:$NAME"
+
+  # Points the names people pull at this build of each image, the way upstream names its own, plus patched and patched-<variant>.
+  # It also runs when some builds failed, so those images keep their last build.
+  names:
+    needs: [release, image]
+    if: always() && needs.release.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Log in to GHCR
+        env:
+          TOKEN: ${{ github.token }}
+        run: echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Name the images
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+          BUILD: ${{ needs.release.outputs.build }}
+        # The aliases follow upstream's publish-web.yml: a prerelease such as web-v3.0.0-beta.69 is also web-v3.0.0-beta,
+        # and a final release is also latest and web-v2, with latest-<variant> and latest-<major> for each GPU variant.
+        run: |
+          published() { docker manifest inspect "$IMAGE:$1" > /dev/null 2>&1; }
+
+          cpu=()
+          for arch in amd64 arm64; do
+            if published "$BUILD-$arch"; then cpu+=("$IMAGE:$BUILD-$arch"); fi
+          done
+          if [ ${#cpu[@]} -gt 0 ]; then
+            tags=(patched "$TAG" "$BUILD")
+            if [[ ${TAG#web-v} == *-* ]]; then tags+=("${TAG%.*}"); else tags+=(latest web-v2); fi
+            docker buildx imagetools create "${tags[@]/#/--tag=$IMAGE:}" "${cpu[@]}"
+          fi
+
+          for gpu in $(jq -r '.[] | select(.whisper != "") | .name + ":" + (.major // "")' <<< "$VARIANTS"); do
+            variant=${gpu%%:*}
+            major=${gpu#*:}
+            if published "$BUILD-$variant"; then
+              tags=("patched-$variant" "$TAG-$variant")
+              if [[ ${TAG#web-v} == *-* ]]; then
+                tags+=("${TAG%.*}-$variant")
+              else
+                tags+=("latest-$variant")
+                if [ -n "$major" ]; then tags+=("latest-$major"); fi
+              fi
+              docker buildx imagetools create "${tags[@]/#/--tag=$IMAGE:}" "$IMAGE:$BUILD-$variant"
+            fi
+          done
