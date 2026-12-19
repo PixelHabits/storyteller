@@ -19,6 +19,11 @@ export const CTC_ENGINES = ["ctc-local", "ctc-server"] as const
 export type CtcEngine = (typeof CTC_ENGINES)[number]
 export const CTC_MODEL_VERSION = "1.0.0"
 
+// Cached emissions record the decode that made them. Raise this whenever
+// decodePcm changes where samples land, so emissions from another decode are
+// made again instead of reused
+export const PCM_DECODE_VERSION = 1
+
 export const CTC_MODEL_VARIANTS = [
   "fp32",
   "fp16",

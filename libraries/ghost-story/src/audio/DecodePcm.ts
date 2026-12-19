@@ -66,12 +66,18 @@ export async function decodePcm(
   const output = options.scratch.unique(".pcm")
   const seconds = (samples: number) => (samples / PCM_SAMPLE_RATE).toFixed(6)
 
+  // FFmpeg's decoder skips packets it cannot decode, such as about a quarter
+  // of an xHE-AAC audiobook's. Filling their time with silence, up to the end
+  // of the range, keeps the samples on the source's timeline
+  const filters = ["aresample=async=1:min_hard_comp=0.01:first_pts=0"]
   const range: string[] = []
   if (request.decodeStart > 0) {
     range.push("-ss", seconds(request.decodeStart))
   }
   if (request.decodeEnd !== null) {
-    range.push("-t", seconds(request.decodeEnd - request.decodeStart))
+    const duration = seconds(request.decodeEnd - request.decodeStart)
+    range.push("-t", duration)
+    filters.push(`apad=whole_dur=${duration}`)
   }
 
   try {
@@ -91,6 +97,8 @@ export async function decodePcm(
           "-vn",
           "-sn",
           "-dn",
+          "-af",
+          filters.join(","),
           "-f",
           "f32le",
           "-ac",

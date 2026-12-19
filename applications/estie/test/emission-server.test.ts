@@ -14,6 +14,7 @@ import {
   type CtcRun,
   type LoadedCtcModel,
   Scratch,
+  decodeEmissionsFrames,
   decodeEmissionsHeader,
   emitRemote,
   fetchEmissionCapabilities,
@@ -401,6 +402,54 @@ describe("emission server", () => {
       ),
       /400.*multiple of 38 s/,
     )
+  })
+
+  it("keeps the timeline of audio with packets missing", async () => {
+    // FFmpeg's decoder skips packets it cannot decode, leaving gaps like
+    // these: one inside the first block and one across its end
+    const gapped = scratch.unique(".m4a")
+    await promisify(execFile)("ffmpeg", [
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "anoisesrc=d=960:c=pink:r=16000:seed=1",
+      "-c:a",
+      "aac",
+      "-bsf:a",
+      "noise=drop=between(pts*tb\\,100\\,110)+between(pts*tb\\,250\\,400)",
+      gapped,
+    ])
+
+    const emitted = await emitRemote(
+      gapped,
+      { url, apiKey: API_KEY },
+      { model: "quartznet15x5", language: "en" },
+    )
+    const { header, frames } = await frameBytes(await readAll(emitted.body))
+
+    assert.strictEqual(header.numFrames, (960 * 16000) / SAMPLES_PER_FRAME)
+
+    // The stub copies samples into the frames, so a second of frames is
+    // silent exactly where the decode filled a gap
+    const { values } = decodeEmissionsFrames(header, frames)
+    const perSecond = (16000 / SAMPLES_PER_FRAME) * header.classes
+    const silent = (second: number) =>
+      values
+        .subarray(second * perSecond, (second + 1) * perSecond)
+        .every((value) => value === 0)
+    for (const [from, to, gap] of [
+      [1, 99, false],
+      [101, 109, true],
+      [111, 249, false],
+      [251, 399, true],
+      [401, 959, false],
+    ] as const) {
+      for (let second = from; second < to; second++) {
+        assert.strictEqual(silent(second), gap, `second ${second}`)
+      }
+    }
   })
 
   it("keeps one model loaded and disposes the one it replaces", () => {

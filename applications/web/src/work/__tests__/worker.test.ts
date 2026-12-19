@@ -8,6 +8,7 @@ import { MessageChannel, type MessagePort } from "node:worker_threads"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 
 import { hashAudioStream } from "@storyteller/align/process"
+import { PCM_DECODE_VERSION } from "@storyteller/ghost-story/constants"
 
 import { setupTestDb, type TestDbContext } from "@/__tests__/harness/testDb"
 import { getEmissionsFilepath } from "@/assets/paths"
@@ -104,7 +105,10 @@ beforeEach(async () => {
   await writeFile(join(emissions, "book.emissions"), "cached")
   await writeFile(
     join(emissions, "book.identity"),
-    JSON.stringify({ audioHash: await hashAudioStream(filepath) }),
+    JSON.stringify({
+      audioHash: await hashAudioStream(filepath),
+      decodeVersion: PCM_DECODE_VERSION,
+    }),
   )
 })
 

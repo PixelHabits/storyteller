@@ -6,6 +6,7 @@ import pino from "pino"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { resolveCtcRun } from "@storyteller/ghost-story"
+import { PCM_DECODE_VERSION } from "@storyteller/ghost-story/constants"
 
 import { hashAudioStream } from "../../common/ffmpeg.ts"
 import { emit } from "../emit.ts"
@@ -19,7 +20,11 @@ let root!: string
 let audio!: string
 let emissions!: string
 
-async function writeCache(stem: string, audioHash?: string) {
+async function writeCache(
+  stem: string,
+  audioHash?: string,
+  decodeVersion: number | null = PCM_DECODE_VERSION,
+) {
   const run = resolveCtcRun({
     model: "quartznet15x5",
     language: "en",
@@ -36,6 +41,7 @@ async function writeCache(stem: string, audioHash?: string) {
       startOffsetSeconds: run.startOffsetSeconds,
       endOffsetSeconds: run.endOffsetSeconds,
       audioHash,
+      decodeVersion: decodeVersion ?? undefined,
     }),
   )
 }
@@ -83,6 +89,11 @@ describe("emissionsMatchAudio", () => {
     expect(await emissionsMatchAudio(audio, emissions)).toBe(false)
   })
 
+  it("rejects emissions made by another decode", async () => {
+    await writeCache(join("CD1", "02"), await hashAudioStream(irving), null)
+    expect(await emissionsMatchAudio(audio, emissions)).toBe(false)
+  })
+
   it("rejects missing emissions", async () => {
     expect(await emissionsMatchAudio(audio, join(root, "none"))).toBe(false)
   })
@@ -117,8 +128,7 @@ describe("emit", () => {
     expect(onStale).not.toHaveBeenCalled()
   })
 
-  it("regenerates emissions for a replaced recording", async () => {
-    await copyFile(irving, join(audio, "CD1", "01.mp3"))
+  async function staleWarning() {
     const { promise, resolve } = Promise.withResolvers<string>()
     const controller = new AbortController()
     await expect(
@@ -127,6 +137,16 @@ describe("emit", () => {
         controller.abort(new Error("stop before transcribing"))
       }),
     ).rejects.toThrow("stop before transcribing")
-    expect(await promise).toContain(join("CD1", "01.mp3"))
+    return await promise
+  }
+
+  it("regenerates emissions for a replaced recording", async () => {
+    await copyFile(irving, join(audio, "CD1", "01.mp3"))
+    expect(await staleWarning()).toContain(join("CD1", "01.mp3"))
+  })
+
+  it("regenerates emissions made by another decode", async () => {
+    await writeCache(join("CD1", "01"), await hashAudioStream(melville), null)
+    expect(await staleWarning()).toContain(join("CD1", "01.mp3"))
   })
 })
