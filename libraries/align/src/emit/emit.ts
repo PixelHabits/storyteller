@@ -24,6 +24,7 @@ import {
   type CtcDevice,
   type CtcEngine,
   type CtcModelFamily,
+  PCM_DECODE_VERSION,
 } from "@storyteller/ghost-story/constants"
 
 import { hashAudioStream } from "../common/ffmpeg.ts"
@@ -131,6 +132,7 @@ export async function emit(
       startOffsetSeconds: run.startOffsetSeconds,
       endOffsetSeconds: run.endOffsetSeconds,
       audioHash: await hashAudioStream(filepath, signal, options.logger),
+      decodeVersion: PCM_DECODE_VERSION,
     }
 
     const emissionSize = await stat(emissionFilepath).then(
@@ -153,7 +155,8 @@ export async function emit(
         cachedIdentity.chunkSeconds === identity.chunkSeconds &&
         cachedIdentity.startOffsetSeconds === identity.startOffsetSeconds &&
         cachedIdentity.endOffsetSeconds === identity.endOffsetSeconds &&
-        cachedIdentity.audioHash === identity.audioHash
+        cachedIdentity.audioHash === identity.audioHash &&
+        cachedIdentity.decodeVersion === identity.decodeVersion
           ? "cached"
           : "stale"
     }
@@ -175,7 +178,7 @@ export async function emit(
     }
     if (track.status === "stale") {
       options.logger?.warn(
-        `Existing emissions for ${track.filepath} came from a different engine, model, precision, chunk length or audio track, regenerating`,
+        `Existing emissions for ${track.filepath} came from a different engine, model, precision, chunk length, decode or audio track, regenerating`,
       )
     }
     pending.push(track)

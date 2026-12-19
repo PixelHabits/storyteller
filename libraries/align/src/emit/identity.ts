@@ -8,6 +8,7 @@ import {
   type CtcDataType,
   type CtcEngine,
   type CtcModelVariant,
+  PCM_DECODE_VERSION,
 } from "@storyteller/ghost-story/constants"
 
 import { hashAudioStream } from "../common/ffmpeg.ts"
@@ -27,6 +28,7 @@ export type EmissionsIdentity = {
   startOffsetSeconds: number
   endOffsetSeconds: number
   audioHash: string
+  decodeVersion: number
 }
 
 export async function readEmissionsIdentity(
@@ -114,8 +116,12 @@ export async function emissionsMatchAudio(
       (stats) => stats.size,
       () => 0,
     )
-    const { audioHash } = await readEmissionsIdentity(`${stem}.identity`)
-    if (size === 0 || !audioHash) return false
+    const { audioHash, decodeVersion } = await readEmissionsIdentity(
+      `${stem}.identity`,
+    )
+    if (size === 0 || !audioHash || decodeVersion !== PCM_DECODE_VERSION) {
+      return false
+    }
 
     const currentHash = await hashAudioStream(
       join(audiobookDir, filename),
