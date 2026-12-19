@@ -1,0 +1,139 @@
+name: image
+
+on:
+  schedule:
+    - cron: '41 * * * *'
+  push:
+    branches:
+      - patched
+  workflow_dispatch:
+
+# Every run builds the tip of patched, one run at a time, so the last run to start publishes the newest commit.
+concurrency:
+  group: image
+
+permissions:
+  contents: read
+  packages: write
+  statuses: write
+
+env:
+  IMAGE: ghcr.io/pixelhabits/storyteller
+  UPSTREAM: https://gitlab.com/storyteller-platform/storyteller
+  # Upstream keeps these in its large-file storage, which GitHub does not have.
+  FIXTURES: libraries/align/src/__fixtures__/mp3/mobydick_001_002_melville.mp3,libraries/align/src/__fixtures__/mp3/sleepy_hollow_irving_vbr.mp3
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout patched
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: patched
+          fetch-depth: 0
+      - name: Log in to GHCR
+        env:
+          TOKEN: ${{ github.token }}
+        run: echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Find upstream release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The newest server release on the v3 line: a beta, a release candidate or a final release.
+          tag=$(curl -fsS "https://gitlab.com/api/v4/projects/storyteller-platform%2Fstoryteller/releases?per_page=100" \
+            | jq -er 'first(.[].tag_name | select(test("^web-v3\\.[0-9]+\\.[0-9]+(-(beta|rc)\\.[0-9]+)?$")))')
+          git fetch --quiet --no-tags "$UPSTREAM.git" "+refs/tags/$tag:refs/tags/$tag"
+          head=$(git rev-parse HEAD)
+          build="${tag#web-v}-$(git rev-parse --short=9 HEAD)"
+          failure="Cannot build on $tag"
+          {
+            echo "tag=$tag"
+            echo "version=${tag#web-v}"
+            echo "head=$head"
+            echo "build=$build"
+            echo "failure=$failure"
+          } >> "$GITHUB_OUTPUT"
+          if docker manifest inspect "$IMAGE:$build" > /dev/null 2>&1; then
+            echo "$IMAGE:$build is already published"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A conflict or a failing test stays reported on the tip of patched; scheduled runs skip it until patched or the release changes.
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            reported=$(gh api "repos/$GITHUB_REPOSITORY/commits/$head/status" \
+              --jq '.statuses[] | select(.context == "image") | .description')
+            if [ "$reported" = "$failure" ]; then
+              echo "Already reported: $failure"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Rebase onto the release
+        id: rebase
+        if: steps.release.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          # The runner installs Git LFS for every repository, and upstream's large files are not on GitHub.
+          GIT_LFS_SKIP_SMUDGE: '1'
+        run: |
+          if git merge-base --is-ancestor "$TAG" HEAD; then
+            echo "patched already contains $TAG"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ! git rebase "$TAG"; then
+            {
+              echo "### Rebase of patched onto $TAG conflicts"
+              echo
+              echo "Stopped at $(git log -1 --format='%h %s' REBASE_HEAD) on:"
+              git diff --name-only --diff-filter=U | sed 's/^/- /'
+            } >> "$GITHUB_STEP_SUMMARY"
+            git rebase --abort
+            exit 1
+          fi
+      - name: Fetch test fixtures
+        if: steps.release.outputs.skip != 'true'
+        run: |
+          git config lfs.url "$UPSTREAM.git/info/lfs"
+          git lfs pull --include="$FIXTURES"
+      - name: Build the build stage
+        if: steps.release.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: docker build --platform linux/amd64 --target builder --build-arg CI_COMMIT_TAG="$TAG" --tag builder .
+      - name: Test
+        id: test
+        if: steps.release.outputs.skip != 'true'
+        # The build context leaves out fixtures, so the test run mounts them.
+        run: |
+          docker run --rm --env NODE_ENV=test \
+            --volume "$PWD/libraries/align/src/__fixtures__/mp3:/app/libraries/align/src/__fixtures__/mp3:ro" \
+            builder sh -c '
+              yarn workspace @storyteller/ghost-story test:emission-server &&
+              yarn workspace @storyteller/align vitest run src/emit/__tests__/identity.test.ts'
+      - name: Build and push
+        if: steps.release.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.release.outputs.version }}
+          HEAD: ${{ steps.release.outputs.head }}
+          BUILD: ${{ steps.release.outputs.build }}
+        run: |
+          docker build --platform linux/amd64 --build-arg CI_COMMIT_TAG="$TAG" \
+            --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label org.opencontainers.image.revision="$HEAD" \
+            --label org.opencontainers.image.version="$VERSION" \
+            --tag "$IMAGE:patched" --tag "$IMAGE:$BUILD" .
+          docker push --all-tags "$IMAGE"
+      - name: Report a failure a retry cannot fix
+        if: failure() && (steps.rebase.outcome == 'failure' || steps.test.outcome == 'failure')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD: ${{ steps.release.outputs.head }}
+          FAILURE: ${{ steps.release.outputs.failure }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" \
+            -f state=failure -f context=image -f description="$FAILURE" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
