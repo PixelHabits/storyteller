@@ -21,12 +21,7 @@ public actor AppleAudioPlayerFactory: AudioPlayerFactory {
     public init() {}
 
     nonisolated public func makePlayer(profile: AudioPlaybackProfile) -> any AudioPlaying {
-        switch profile {
-            case .smilSegment:
-                return AppleSMILAudioPlayer()
-            case .audiobookTrack:
-                return AppleAudiobookAudioPlayer()
-        }
+        AppleAudioPlayer()
     }
 
     public func prepareSession(longForm: Bool) async {
@@ -178,7 +173,7 @@ private final class NotificationObserverBag: @unchecked Sendable {
     }
 }
 
-actor AppleSMILAudioPlayer: AudioPlaying {
+actor AppleAudioPlayer: AudioPlaying {
     private var player: AVPlayer?
     private let endObserverBag = NotificationObserverBag()
     private var desiredRate: Double = 1.0
@@ -208,7 +203,7 @@ actor AppleSMILAudioPlayer: AudioPlaying {
                 object: playerItem,
                 queue: nil,
             ) { [weak self] _ in
-                debugLog("[AppleSMILAudioPlayer] Audio finished playing")
+                debugLog("[AppleAudioPlayer] Audio finished playing")
                 guard let self else { return }
                 Task { await self.emit(.didFinishPlaying) }
             }
@@ -218,7 +213,7 @@ actor AppleSMILAudioPlayer: AudioPlaying {
 
         let duration = playerItem.duration.seconds
         let normalizedDuration = duration.isFinite && duration > 0 ? duration : 0
-        debugLog("[AppleSMILAudioPlayer] Audio loaded, duration: \(normalizedDuration)s")
+        debugLog("[AppleAudioPlayer] Audio loaded, duration: \(normalizedDuration)s")
         return normalizedDuration
     }
 
@@ -311,135 +306,7 @@ actor AppleSMILAudioPlayer: AudioPlaying {
             }
         )
 
-        debugLog("[AppleSMILAudioPlayer] Audio session observers registered")
-    }
-    #else
-    private func configureSessionObserversIfNeeded() {}
-    #endif
-}
-
-// Avoid inheriting MainActor isolation from AVAudioPlayerDelegate in newer SDKs.
-private nonisolated final class AudioPlayerFinishRelay: NSObject, AVAudioPlayerDelegate,
-    @unchecked Sendable
-{
-    var onFinish: (@Sendable () -> Void)?
-
-    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        onFinish?()
-    }
-}
-
-actor AppleAudiobookAudioPlayer: AudioPlaying {
-    private var player: AVAudioPlayer?
-    private let finishRelay = AudioPlayerFinishRelay()
-    private var desiredRate: Float = 1.0
-    private var desiredVolume: Float = 1.0
-    private var eventHandler: (@Sendable (AudioPlayerEvent) -> Void)?
-
-    #if os(iOS) || os(watchOS) || os(tvOS)
-    private let sessionObserverBag = NotificationObserverBag()
-    #endif
-
-    func load(url: URL) throws -> TimeInterval {
-        player?.stop()
-        player = nil
-        configureSessionObserversIfNeeded()
-
-        if finishRelay.onFinish == nil {
-            finishRelay.onFinish = { [weak self] in
-                debugLog("[AppleAudiobookAudioPlayer] Audio finished playing")
-                guard let self else { return }
-                Task { await self.emit(.didFinishPlaying) }
-            }
-        }
-
-        let newPlayer = try AVAudioPlayer(contentsOf: url)
-        newPlayer.prepareToPlay()
-        newPlayer.enableRate = true
-        newPlayer.rate = desiredRate
-        newPlayer.volume = desiredVolume
-        newPlayer.delegate = finishRelay
-        player = newPlayer
-
-        return newPlayer.duration
-    }
-
-    func play() {
-        player?.play()
-    }
-
-    func pause() {
-        player?.pause()
-    }
-
-    func stop() {
-        player?.stop()
-        player = nil
-    }
-
-    func seek(to seconds: TimeInterval) {
-        player?.currentTime = max(0, seconds)
-    }
-
-    var currentTime: TimeInterval {
-        player?.currentTime ?? 0
-    }
-
-    var duration: TimeInterval {
-        player?.duration ?? 0
-    }
-
-    func setRate(_ rate: Double) {
-        desiredRate = Float(rate)
-        player?.rate = Float(rate)
-    }
-
-    func setVolume(_ volume: Double) {
-        desiredVolume = Float(volume)
-        player?.volume = Float(volume)
-    }
-
-    func setEventHandler(_ handler: @escaping @Sendable (AudioPlayerEvent) -> Void) {
-        eventHandler = handler
-    }
-
-    private func emit(_ event: AudioPlayerEvent) {
-        eventHandler?(event)
-    }
-
-    #if os(iOS) || os(watchOS) || os(tvOS)
-    private func configureSessionObserversIfNeeded() {
-        guard sessionObserverBag.isEmpty else { return }
-
-        let session = AVAudioSession.sharedInstance()
-
-        sessionObserverBag.add(
-            NotificationCenter.default.addObserver(
-                forName: AVAudioSession.interruptionNotification,
-                object: session,
-                queue: nil,
-            ) { [weak self] notification in
-                guard let self, let event = audioInterruptionEvent(from: notification) else {
-                    return
-                }
-                Task { await self.emit(event) }
-            }
-        )
-
-        sessionObserverBag.add(
-            NotificationCenter.default.addObserver(
-                forName: AVAudioSession.routeChangeNotification,
-                object: session,
-                queue: nil,
-            ) { [weak self] notification in
-                guard let self, let event = audioRouteChangeEvent(from: notification) else {
-                    return
-                }
-                Task { await self.emit(event) }
-            }
-        )
-
-        debugLog("[AppleAudiobookAudioPlayer] Audio session observers registered")
+        debugLog("[AppleAudioPlayer] Audio session observers registered")
     }
     #else
     private func configureSessionObserversIfNeeded() {}

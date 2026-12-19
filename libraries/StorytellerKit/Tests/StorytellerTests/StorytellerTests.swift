@@ -4,6 +4,23 @@ import Testing
 @testable import StorytellerAppleKit
 @testable import StorytellerKit
 
+#if canImport(AVFoundation)
+@Test func standaloneAudiobookPlaysXHEAAC() async throws {
+    // Three seconds of a 440 Hz tone encoded with exhale (mode b) and remuxed by FFmpeg.
+    let url = try #require(Bundle.module.url(forResource: "tone", withExtension: "m4a"))
+    let player = AppleAudioPlayerFactory().makePlayer(profile: .audiobookTrack)
+    _ = try await player.load(url: url)
+    await player.setVolume(0)
+    await player.play()
+    for _ in 0..<50 {
+        if await player.currentTime > 0 { break }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+    #expect(await player.currentTime > 0)
+    await player.stop()
+}
+#endif
+
 @Test func playerBookDataIdentityIgnoresMutableMetadata() async throws {
     var originalMetadata = makeBook(publicationDate: nil, sourceID: "source-a")
     var refreshedMetadata = originalMetadata

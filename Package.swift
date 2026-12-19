@@ -110,6 +110,7 @@ let package = Package(
             name: "StorytellerTests",
             dependencies: ["StorytellerKit", "StorytellerAppleKit"],
             path: "libraries/StorytellerKit/Tests/StorytellerTests",
+            resources: [.copy("tone.m4a")],
         ),
     ],
 )
