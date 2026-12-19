@@ -731,6 +731,16 @@ export async function writeMetadataToEpub(
     }
   }
 
+  // A client that holds only the file uses this to find the book on the server.
+  await epub.replaceMetadata(
+    (item) => item.properties["property"] === "storyteller:book-uuid",
+    {
+      type: "meta",
+      properties: { property: "storyteller:book-uuid" },
+      value: book.uuid,
+    },
+  )
+
   await epub.setPackageVocabularyPrefix(
     "storyteller",
     "https://storyteller-platform.dev/storyteller/docs/vocabulary",

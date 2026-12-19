@@ -9,6 +9,7 @@ It builds every image upstream publishes, the same way: the CPU image for amd64 
 ## Changes
 
 - 2026-12-19, `fix(ghost-story): keep decoded audio on the source's timeline`. FFmpeg skips audio packets it cannot decode, such as many packets in xHE-AAC audiobooks, so every sentence the aligner found was placed too early.
+- 2026-12-19, `feat(web): write the book's uuid into its EPUB files`. The ebook and readaloud files carry `<meta property="storyteller:book-uuid">`, so a reader that has only the file can ask the server for its place in the book.
 
 The fork also adds two files of its own: this file and the image workflow, both on 2026-12-19.
 

@@ -1,8 +1,13 @@
 import assert from "node:assert"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
-import { describe, it } from "vitest"
+import { describe, it, onTestFinished } from "vitest"
 
-import { applyFieldOverrides } from "@/assets/metadata"
+import { Epub } from "@storyteller/epub"
+
+import { applyFieldOverrides, writeMetadataToEpub } from "@/assets/metadata"
 import { type BookWithRelations } from "@/database/books"
 import {
   type MetadataFieldOverrides,
@@ -253,5 +258,42 @@ describe("applyFieldOverrides", () => {
         ["Alice"],
       )
     })
+  })
+})
+
+describe("writeMetadataToEpub", () => {
+  it("writes the book's uuid into the package metadata once", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "storyteller-metadata-"))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const path = join(dir, "book.epub")
+    {
+      using epub = await Epub.create(path, {
+        title: "Moby Dick",
+        language: new Intl.Locale("en"),
+        identifier: "moby-dick",
+      })
+      await epub.saveAndClose()
+    }
+
+    const uuids = [
+      "11111111-1111-4111-8111-111111111111",
+      "22222222-2222-4222-8222-222222222222",
+    ] as const
+    for (const uuid of uuids) {
+      using epub = await Epub.from(path)
+      await writeMetadataToEpub(makeBook({ uuid }), epub, {
+        format: "readaloud",
+      })
+      await epub.saveAndClose()
+    }
+
+    using epub = await Epub.from(path)
+    const metas = await epub.findAllMetadataItems(
+      (item) => item.properties["property"] === "storyteller:book-uuid",
+    )
+    assert.deepStrictEqual(
+      metas.map((meta) => meta.value),
+      [uuids[1]],
+    )
   })
 })
