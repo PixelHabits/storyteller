@@ -138,6 +138,8 @@ struct ProgressPersistenceTests {
                     uploadPending: {
                         #expect(await progress.getPendingProgressSyncs().isEmpty)
                     },
+                    fetch: { _ in nil },
+                    record: { _, _ in },
                 ),
             )
         }
@@ -338,10 +340,10 @@ struct ProgressPersistenceTests {
     }
 }
 
-private struct ProgressFileFixture: Sendable {
+struct ProgressFileFixture: Sendable {
     let directory: URL
     var file: URL { directory.appendingPathComponent("progress.json") }
-    let book = BookID(sourceID: "test-source", uuid: "test-book")
+    let book = BookID(sourceID: "test-source", uuid: UUID().uuidString)
     let locator = BookLocator(
         href: "chapter.xhtml",
         type: "application/xhtml+xml",

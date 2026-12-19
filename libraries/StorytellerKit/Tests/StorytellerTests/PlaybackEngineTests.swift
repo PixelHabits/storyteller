@@ -10,6 +10,8 @@ private actor EngineTestPlayer: AudioPlaying {
     var loads: [URL] = []
     var seeks: [Double] = []
     var playing = false
+    var starts: [Double] = []
+    let seekGate = EnginePreparationGate()
     var rejectSeek = false
     private var handler: (@Sendable (AudioPlayerEvent) -> Void)?
     func load(url: URL) async throws -> TimeInterval {
@@ -18,10 +20,14 @@ private actor EngineTestPlayer: AudioPlaying {
         playing = false
         return duration
     }
-    func play() async { playing = true }
+    func play() async {
+        starts.append(currentTime)
+        playing = true
+    }
     func pause() async { playing = false }
     func stop() async { playing = false }
     func seek(to seconds: TimeInterval) async {
+        await seekGate.wait()
         seeks.append(seconds)
         if !rejectSeek { currentTime = seconds }
     }
@@ -30,6 +36,7 @@ private actor EngineTestPlayer: AudioPlaying {
     func setEventHandler(_ handler: @escaping @Sendable (AudioPlayerEvent) -> Void) async {
         self.handler = handler
     }
+    func send(_ event: AudioPlayerEvent) { handler?(event) }
     func setRejectSeek() { rejectSeek = true }
     func advance(to time: Double) { currentTime = time }
 }
@@ -442,4 +449,233 @@ private struct SuspendedEngineFactory: AudioPlayerFactory {
     #expect(stopped)
     await engine.removeStateObserver(id: observer)
     await engine.cleanup()
+}
+
+@StorytellerUIActor
+@Suite("Resume playback", .serialized)
+struct ResumePlaybackTests {
+    enum Scenario: CaseIterable {
+        case newer, equal, older, missing, offline, late
+        case pause, changeBook, secondTap, seek, seeking, skip, chapter, newerPoll, olderPoll
+        case appPlay, appToggle, remoteToggle, local, localToggle, liveOnly, interruption
+    }
+
+    @Test(arguments: Scenario.allCases)
+    func resume(_ scenario: Scenario) async throws {
+        let original = await SettingsActor.shared.config.sync
+        try await SettingsActor.shared.updateConfig(
+            autoSyncToNewerServerPosition: [
+                .appPlay, .appToggle, .secondTap, .interruption, .newerPoll, .olderPoll,
+            ].contains(scenario),
+            liveReadingSyncEnabled: scenario == .liveOnly,
+        )
+        do {
+            try await checkPlayback(scenario)
+        } catch {
+            Issue.record(error)
+        }
+        try await SettingsActor.shared.updateConfig(
+            autoSyncToNewerServerPosition: original.autoSyncToNewerServerPosition,
+            liveReadingSyncEnabled: original.liveReadingSyncEnabled,
+        )
+    }
+
+    private func checkPlayback(_ scenario: Scenario) async throws {
+        let fixture = try ProgressFileFixture()
+        defer { fixture.remove() }
+        let progress = ProgressSyncActor(queuePersistence: fixture.persistence)
+        let factory = EngineTestFactory()
+        let engine = PlaybackEngineActor(factory: factory)
+        let (metadata, timeline) = audioTimeline()
+        let book = fixture.book
+        try await engine.load(timeline: timeline, bookID: book, audiobook: metadata)
+        let server = ResumeServer()
+        defer { server.answer = nil }
+        let session = ReadingSession(
+            metadata: fixture.metadata,
+            category: .audio,
+            localMediaPath: nil,
+            settings: HeadlessReaderSettings(),
+            engine: engine,
+            progressAccess: ReadingProgressAccess(
+                read: { try await progress.readBookProgress(for: $0) },
+                save: { id, locator, time, _ in
+                    let result = await progress.queueOfflineProgress(
+                        bookID: id,
+                        locator: locator,
+                        timestamp: time,
+                    )
+                    await server.upload(progress.getPendingProgressSyncs())
+                    return result != nil
+                },
+                uploadPending: { await server.upload(progress.getPendingProgressSyncs()) },
+                fetch: { await server.fetch($0) },
+                record: { await progress.updateServerPositions([$0: $1]) },
+            ),
+        )
+        session.content = ReadingContent(text: nil, audio: timeline)
+        try await engine.seek(to: 9)
+        let polled = try #require(await session.currentAudioLocator())
+        try await engine.seek(to: 7)
+        let remote = try #require(await session.currentAudioLocator())
+        try await engine.seek(to: 2)
+        await session.acceptAudioPosition()
+        session.playback.acceptedAt = 100
+        session.playback.savedAt = 100
+        let local = try #require(session.playback.accepted)
+        let cancelled = [.pause, .changeBook, .secondTap].contains(scenario)
+        if cancelled || scenario == .offline || scenario == .older {
+            _ = await progress.queueOfflineProgress(bookID: book, locator: local, timestamp: 100)
+        } else {
+            await progress.restoreCachedPositions([book: position(local, 100)])
+        }
+
+        server.answer = {
+            switch scenario {
+                case .missing, .offline: return nil
+                case .pause: await session.pause()
+                case .changeBook: await session.close(.endSession)
+                case .secondTap: try? await session.togglePlayback()
+                case .seek: _ = await session.seekToProgress(0.25)
+                case .seeking:
+                    let gate = factory.player.seekGate
+                    await gate.arm()
+                    Task { _ = await session.seekToProgress(0.25) }
+                    for _ in 0..<200 where !(await gate.entered) {
+                        try? await Task.sleep(for: .milliseconds(1))
+                    }
+                    #expect(await gate.entered)
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(50))
+                        await gate.release()
+                    }
+                case .skip: await session.handlePlaybackCommand(.skipForward(4))
+                case .chapter: await session.nextChapter()
+                case .newerPoll, .olderPoll:
+                    let timestamp: Double = scenario == .newerPoll ? 300 : 150
+                    await progress.updateServerPositions([book: position(polled, timestamp)])
+                    await session.applyIncomingPosition(.init(locator: polled, timestamp: timestamp))
+                case .late:
+                    await Task { try? await Task.sleep(for: .milliseconds(1500)) }.value
+                default: break
+            }
+            return position(remote, scenario == .equal ? 100 : scenario == .older ? 50 : 200)
+        }
+        let start = ContinuousClock.now
+        switch scenario {
+            case .appPlay, .local, .liveOnly: try await session.play()
+            case .appToggle, .localToggle: try await session.togglePlayback()
+            case .secondTap: try? await session.togglePlayback()
+            case .interruption:
+                await session.installPlaybackObservation()
+                try await engine.play()
+                await factory.player.send(.interruptionBegan)
+                for _ in 0..<1000 where !session.playback.resumeAfterInterruption {
+                    try await Task.sleep(for: .milliseconds(1))
+                }
+                await factory.player.send(.interruptionEnded(shouldResume: true))
+                for _ in 0..<1000 where await factory.player.starts.count < 2 {
+                    try await Task.sleep(for: .milliseconds(1))
+                }
+                #expect(server.requests.isEmpty)
+                #expect(await factory.player.starts.count == 2)
+                await session.close(.endSession)
+                return
+            case .remoteToggle: await session.handlePlaybackCommand(.togglePlayPause)
+            default: await session.handlePlaybackCommand(.play)
+        }
+        let localOnly = [.local, .localToggle, .liveOnly].contains(scenario)
+        #expect(server.requests == (localOnly ? [] : [book]))
+        #expect(session.offeredProgress == nil)
+        if scenario == .late {
+            #expect(start.duration(to: .now) >= .milliseconds(800))
+            #expect(start.duration(to: .now) < .milliseconds(1400))
+            try await Task.sleep(for: .milliseconds(600))
+        }
+        if cancelled {
+            #expect(await factory.player.starts.isEmpty)
+            #expect(await progress.getPendingProgressSyncs().first?.locator == local)
+            #expect(await progress.getBookProgress(for: book)?.timestamp == 100)
+        } else {
+            let expected: Double = switch scenario {
+                case .newer, .appPlay, .appToggle, .remoteToggle, .olderPoll: 7
+                case .newerPoll: 9
+                case .seek, .seeking: 5
+                case .skip: 6
+                case .chapter: 4
+                default: 2
+            }
+            #expect(await factory.player.starts == [expected])
+            #expect(await factory.player.currentTime == expected)
+            if scenario == .appPlay {
+                #expect(await progress.getSyncHistory(for: book).last?.locator == remote)
+                let visits = await ReadingTimelineActor.shared.getVisits(for: book)
+                #expect(visits.last?.endLocator == remote)
+            }
+            let moved = [.seek, .seeking, .skip, .chapter].contains(scenario)
+            await factory.player.advance(to: expected + 1)
+            await engine.reconcilePositionFromPlayer()
+            await session.pause()
+            let first = try #require(server.uploads.first)
+            #expect(first.bookID == book)
+            let elapsed = moved ? expected : expected + 1
+            #expect(first.locator.href == (elapsed == 10 ? "b.mp3" : "a.mp3"))
+            #expect(first.locator.locations?.fragments == ["t=\(elapsed == 10 ? 0 : elapsed)"])
+            #expect(first.timestamp > 200)
+        }
+        await session.close(.endSession)
+        await progress.clearSyncHistory(for: book)
+        await ReadingTimelineActor.shared.clearVisits(for: book)
+    }
+}
+
+private func position(_ locator: BookLocator, _ timestamp: Double) -> BookReadingPosition {
+    .init(uuid: nil, locator: locator, timestamp: timestamp, createdAt: nil, updatedAt: nil)
+}
+
+@StorytellerUIActor
+final class ResumeServer {
+    var requests: [BookID] = []
+    var uploads: [PendingProgressSync] = []
+    var answer: (() async -> BookReadingPosition?)?
+    func fetch(_ book: BookID) async -> BookReadingPosition? {
+        requests.append(book)
+        let response = answer
+        answer = nil
+        return await response?()
+    }
+    func upload(_ pending: [PendingProgressSync]) {
+        uploads += pending
+    }
+}
+
+extension ResumePlaybackTests {
+    @Test(arguments: [false, true])
+    func pageTurn(duringRequest: Bool) async throws {
+        let server = ResumeServer()
+        defer { server.answer = nil }
+        let h = try await ProtocolTestSession.make(audio: true, server: server)
+        try await h.engine.seek(to: 10)
+        let next = try #require(await h.session.currentAudioLocator())
+        try await h.engine.seek(to: 0)
+        let first = try #require(await h.session.currentAudioLocator())
+        h.view.playheadVisible = false
+        h.view.visibleIDs = ["s1"]
+        h.view.fullyVisibleIDs = ["s1"]
+        if !duringRequest {
+            h.view.hold = true
+            h.session.turnPageRight()
+        }
+        server.answer = {
+            if duringRequest {
+                h.session.turnPageRight()
+                return position(first, 200)
+            }
+            return position(next, 200)
+        }
+        await h.session.handlePlaybackCommand(.play)
+        #expect(await h.factory.player.playing)
+        #expect(await h.factory.player.currentTime == 10)
+        await h.close()
+    }
 }

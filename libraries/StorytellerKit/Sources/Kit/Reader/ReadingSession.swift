@@ -376,6 +376,28 @@ struct ReadingProgressAccess: Sendable {
     let read: @Sendable (BookID) async throws -> BookProgress?
     let save: @Sendable (BookID, BookLocator, Double, SyncReason) async -> Bool
     let uploadPending: @Sendable () async -> Void
+    let fetch: @Sendable (BookID) async -> BookReadingPosition?
+    let record: @Sendable (BookID, BookReadingPosition) async -> Void
+
+    func fetchForPlayback(_ book: BookID) async -> BookReadingPosition? {
+        // The source may keep running after cancellation. Only the waiting session can use its reply.
+        let (positions, result) = AsyncStream<BookReadingPosition>.makeStream()
+        let request = Task {
+            if let position = await fetch(book) { result.yield(position) }
+            result.finish()
+        }
+        let deadline = Task {
+            try await Task.sleep(for: .seconds(1))
+            result.finish()
+        }
+        defer {
+            request.cancel()
+            deadline.cancel()
+        }
+        var responses = positions.makeAsyncIterator()
+        return await responses.next()
+    }
+
     static let live = ReadingProgressAccess(
         read: { try await ProgressSyncActor.shared.readBookProgress(for: $0) },
         save: { book, locator, timestamp, reason in
@@ -392,5 +414,13 @@ struct ReadingProgressAccess: Sendable {
             return persisted.locator == locator && persisted.timestamp == timestamp
         },
         uploadPending: { await ProgressSyncActor.shared.scheduleQueueFlush() },
+        fetch: { book in
+            guard await BookServiceActor.shared.sourceKind(for: book.sourceID) == .storyteller
+            else { return nil }
+            return await BookServiceActor.shared.fetchBookPosition(bookID: book)
+        },
+        record: { book, position in
+            await ProgressSyncActor.shared.updateServerPositions([book: position])
+        },
     )
 }

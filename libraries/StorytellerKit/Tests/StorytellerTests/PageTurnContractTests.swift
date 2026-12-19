@@ -249,6 +249,7 @@ struct ProtocolTestSession {
         freeBrowse: String = "never",
         freshAudio: Bool = false,
         audioEntries: [SMILEntry]? = nil,
+        server: ResumeServer? = nil,
     )
         async throws -> Self
     {
@@ -290,6 +291,8 @@ struct ProtocolTestSession {
                 read: { _ in try await progress.read() },
                 save: { _, locator, time, _ in await progress.save(locator, time) },
                 uploadPending: { await progress.uploadPending() },
+                fetch: { await server?.fetch($0) },
+                record: { _, _ in },
             ),
         )
         let entries: [SMILEntry] =

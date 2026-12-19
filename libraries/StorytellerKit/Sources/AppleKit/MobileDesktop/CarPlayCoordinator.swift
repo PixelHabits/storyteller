@@ -103,7 +103,7 @@ public final class CarPlayCoordinator {
             bookID: metadata.id,
             category: category,
         )
-        try await session.play()
+        try await session.play(from: .remote)
     }
     public var isPlaying: Bool { snapshot?.isPlaying ?? false }
     public var activeBookId: BookID? { snapshot?.kind.bookID }

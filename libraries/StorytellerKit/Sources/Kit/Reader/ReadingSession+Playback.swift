@@ -7,6 +7,10 @@ final class ReadingPlayback {
     enum Origin { case restored, userText, userAudio, playback, remote }
     var origin: Origin = .restored
     var playbackRequestID = UUID()
+    struct PendingPlay {
+        var polled: IncomingServerPosition?
+    }
+    var pendingPlay: PendingPlay?
     var observed: SMILPlaybackState? {
         didSet { isPlaying = observed?.isPlaying ?? false }
     }
@@ -136,7 +140,7 @@ extension ReadingSession {
                         self.playback.resumeAfterInterruption = true
                     case .interruptionEnded(let shouldResume):
                         if shouldResume && self.playback.resumeAfterInterruption {
-                            try? await self.play()
+                            try? await self.play(from: .interruption)
                         }
                         self.playback.resumeAfterInterruption = false
                         self.scheduleReconciliation(reason: "interruption ended")
@@ -327,6 +331,7 @@ extension ReadingSession {
     public func pause() async {
         guard !isEnded else { return }
         playback.playbackRequestID = UUID()
+        playback.pendingPlay = nil
         playback.resumeAfterInterruption = false
         navigation.freeBrowseCooldown?.cancel()
         navigation.freeBrowseCooldown = nil
@@ -339,25 +344,41 @@ extension ReadingSession {
         scheduleReconciliation(reason: "pause")
     }
 
-    public func togglePlayback() async throws {
+    public enum PlaybackStart { case app, remote, interruption }
+
+    public func togglePlayback(from source: PlaybackStart = .app) async throws {
         guard !isEnded else { throw CancellationError() }
         let request = UUID()
         playback.playbackRequestID = request
         let playing = await engine.getCurrentState()?.isPlaying ?? false
         guard !isEnded, playback.playbackRequestID == request else { throw CancellationError() }
-        if playing { await pause() } else { try await play() }
+        if playing || playback.pendingPlay != nil {
+            await pause()
+        } else {
+            try await play(from: source)
+        }
     }
 
-    public func play() async throws {
+    public func play(from source: PlaybackStart = .app) async throws {
         let request = UUID()
         playback.playbackRequestID = request
+        playback.pendingPlay = nil
         await awaitPreparation()
         guard !isEnded, audioKind != nil, playback.playbackRequestID == request else {
             throw CancellationError()
         }
         if let error = lastPrepareError { throw error }
         try await adoptBrowsePositionBeforePlay()
+        let checkServer = switch source {
+            case .app: await SettingsActor.shared.config.sync.autoSyncToNewerServerPosition
+            case .remote: true
+            case .interruption: false
+        }
         guard !isEnded, playback.playbackRequestID == request else { throw CancellationError() }
+        if checkServer {
+            await refreshBeforePlay(request: request)
+            guard !isEnded, playback.playbackRequestID == request else { throw CancellationError() }
+        }
         let peer = navigation.peer
         let revision = beginAudioNavigation()
         defer { finishAudioNavigation(revision) }
@@ -386,6 +407,32 @@ extension ReadingSession {
         await saveProgressLocally(reason: .userStartedPlayback)
         scheduleReconciliation(reason: "play")
         await publishPlayback()
+    }
+
+    private func refreshBeforePlay(request: UUID) async {
+        let revision = navigation.revision
+        playback.pendingPlay = .init()
+        let answer = await progressAccess.fetchForPlayback(bookID)
+        guard !isEnded, playback.playbackRequestID == request else { return }
+        let poll = playback.pendingPlay?.polled
+        playback.pendingPlay = nil
+        if navigation.revision != revision {
+            if case .user = navigation.pending?.purpose {
+                await ensureSynced(reason: "page turn during Play")
+            } else if navigation.audioOperation != nil {
+                await engine.waitForPendingSeek()
+            }
+            return
+        }
+        if let answer, let locator = answer.locator, let timestamp = answer.timestamp,
+            timestamp > max(playback.acceptedAt ?? 0, poll?.timestamp ?? 0)
+        {
+            if await acceptServerPosition(.init(locator: locator, timestamp: timestamp)) {
+                await progressAccess.record(bookID, answer)
+            }
+        } else if let poll, poll.timestamp > (playback.acceptedAt ?? 0) {
+            await acceptServerPosition(poll)
+        }
     }
 
     public func setPlaybackRate(_ value: Double) async {
@@ -489,9 +536,9 @@ extension ReadingSession {
     func handleRemoteCommand(_ command: RemoteCommand) async {
         guard !isEnded else { return }
         switch command {
-            case .play: try? await play()
+            case .play: try? await play(from: .remote)
             case .pause: await pause()
-            case .togglePlayPause: try? await togglePlayback()
+            case .togglePlayPause: try? await togglePlayback(from: .remote)
             case .skipForward(let seconds):
                 let revision = beginAudioNavigation()
                 defer { finishAudioNavigation(revision) }
@@ -525,6 +572,12 @@ extension ReadingSession {
             playback.offered = nil
             return
         }
+        if !accepted, let pending = playback.pendingPlay {
+            if position.timestamp > (pending.polled?.timestamp ?? 0) {
+                playback.pendingPlay?.polled = position
+            }
+            return
+        }
         guard accepted || position.timestamp > (playback.dismissedTimestamp ?? 0) else { return }
         playback.offered = position
         let sync = await SettingsActor.shared.config.sync
@@ -536,6 +589,11 @@ extension ReadingSession {
         guard navigation.pending == nil, navigation.snapshot?.gesture?.active != true else {
             return
         }
+        await acceptServerPosition(position)
+    }
+
+    @discardableResult
+    private func acceptServerPosition(_ position: IncomingServerPosition) async -> Bool {
         let revision = beginAudioNavigation()
         defer { finishAudioNavigation(revision) }
         if content.hasAudio {
@@ -544,10 +602,10 @@ extension ReadingSession {
                 guard !position.locator.type.contains("audio"),
                     let section = findSectionIndex(for: position.locator.href, in: bookStructure),
                     bookStructure[section].mediaOverlay.isEmpty
-                else { return }
+                else { return false }
                 await engine.pause()
             }
-            guard navigation.revision == revision, !isEnded else { return }
+            guard navigation.revision == revision, !isEnded else { return false }
             playback.acceptedAudio = restored
         } else {
             playback.acceptedAudio = false
@@ -565,6 +623,7 @@ extension ReadingSession {
         navigation.confirmed = nil
         scheduleReconciliation(reason: "accepted remote progress")
         await publishPlayback()
+        return true
     }
 
     public func currentSnapshot() async -> AudioSessionSnapshot? {

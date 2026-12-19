@@ -185,6 +185,10 @@ public actor PlaybackEngineActor {
         return span.bookStart + min(max(0, sourceTime - span.sourceStart), span.duration)
     }
 
+    func waitForPendingSeek() async {
+        _ = try? await mutation?.value
+    }
+
     public func seek(to time: Double) async throws {
         let token = generation
         try await mutate { [self] in
